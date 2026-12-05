@@ -1,0 +1,12 @@
+# build artifacts
+build/
+objs/
+
+# frameworks are fetched at build time from the installed Dock.pock bundle
+vendor/
+
+# machine-local Pock settings backups created by install.sh
+*.plist
+
+*.log
+.DS_Store
