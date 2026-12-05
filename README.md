@@ -2,6 +2,19 @@
 
 > **EN:** Touch Bar widget for [Pock](https://pock.app) that mirrors OpenChamber session notifications: a blinking `?` / `!` when sessions wait for you, a dice-shaped button, and a `✓N` counter of finished main sessions. Quiet while the Mac sleeps.
 
+## Как выглядит
+
+| Состояние | Вид | Когда появляется |
+|---|---|---|
+| пусто | ![пусто](docs/screenshots/state-empty.png) | ничего не происходит — виджет не занимает места |
+| вопрос | ![вопрос](docs/screenshots/state-question.png) | мигающий `?` — сессия ждёт ответа на вопрос/форму |
+| подтверждения | ![подтверждения](docs/screenshots/state-confirm.png) | мигающий `!N` — N сессий ждут подтверждения разрешений |
+| смешанно | ![смешанно](docs/screenshots/state-mixed.png) | мигающий `?N` — N сессий ждут вопросов/страниц |
+| готово | ![готово](docs/screenshots/state-ready.png) | `✓N` — N основных сессий завершились (без мигания) |
+| всё вместе | ![всё вместе](docs/screenshots/state-both.png) | `✓1` + `?1` + куб — есть и завершённые, и ожидающие |
+
+Рендеры точные: это те же вью, что рисует панель (контраст/размеры настоящие). Мигание `?`/`!` на статичном скриншоте не видно — вживую знак плавно гаснет и появляется каждые 0,6 с.
+
 Виджет Touch Bar для [Pock](https://pock.app), который показывает статус сессий OpenChamber — не открывая приложение.
 
 ## Что показывает

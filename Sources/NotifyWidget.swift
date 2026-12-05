@@ -606,3 +606,38 @@ final class NotifyWidget: NSObject, PKWidget {
         }
     }
 }
+
+// MARK: - Render/testing hooks
+
+extension NotifyWidget {
+
+    /// Force a state without polling (used only by the screenshot harness).
+    func debugSetState(waitingGlyph: String?, waitingCount: Int, readySessions ready: Set<String>) {
+        lastWaitingGlyph = waitingGlyph
+        lastWaitingCount = waitingCount
+        readySessions = ready
+        if !ready.isEmpty { lastReadyAt = Date() }
+        refreshUI()
+    }
+
+    /// Swap the template icon for a pre-colored (non-template) one so that an
+    /// offscreen render keeps the Touch Bar look (system tinting does not run
+    /// in a manual bitmap context). Adds the icon to the row if the widget was
+    /// created without the bundled resource (screenshot harness case).
+    func debugSetIcon(_ image: NSImage) {
+        if !hasIcon {
+            iconGapView.isHidden = false
+            rowStack.addArrangedSubview(iconGapView)
+            iconView.isHidden = false
+            rowStack.addArrangedSubview(iconView)
+            NSLayoutConstraint.activate([
+                iconView.widthAnchor.constraint(equalToConstant: iconSide),
+                iconView.heightAnchor.constraint(equalToConstant: iconSide),
+            ])
+            hasIcon = true
+        }
+        iconView.image = image
+        iconView.image?.isTemplate = false
+        refreshUI()
+    }
+}
