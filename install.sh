@@ -74,6 +74,9 @@ codesign --force --deep -s - build/OpenChamber.pock >/dev/null 2>&1
 echo "signed: $(codesign -dv build/OpenChamber.pock 2>&1 | grep -m1 Identifier)"
 
 echo "== 6. stop Pock, reorder widgets (OpenChamber left of Status) =="
+if [ "${NO_RESTART:-0}" = "1" ]; then
+  echo "NO_RESTART: skipping Pock restart and defaults reorder (order already set)"
+else
 pkill -x Pock 2>/dev/null || true
 sleep 2
 python3 - "$WIDGET_ID" <<'PY'
@@ -105,6 +108,7 @@ if changed:
 else:
     print("already in order, no changes")
 PY
+fi
 
 echo "== 7. install widget =="
 rm -rf "$W/OpenChamber.pock"
@@ -112,6 +116,10 @@ cp -R build/OpenChamber.pock "$W/OpenChamber.pock"
 echo "installed: $W/OpenChamber.pock"
 
 echo "== 8. start Pock =="
+if [ "${NO_RESTART:-0}" = "1" ]; then
+  echo "NO_RESTART: Pock will be restarted once by the caller"
+else
 open -a Pock
 sleep 6
 pgrep -lx Pock && echo "POCK RUNNING" || echo "WARNING: Pock is not running (check manually: open -a Pock)"
+fi

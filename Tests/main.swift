@@ -239,9 +239,56 @@ func runTransitionCases() {
     if failures > 0 { print("TRANSITION TESTS FAILED: \(failures)") } else { print("ALL TRANSITION TESTS PASSED") }
 }
 
+/// Compact two-tier "✓N" badge geometry (pure). Independent expectations are
+/// recomputed by hand from the deterministic fake glyph metrics.
+func runBadgeCases() {
+    /// Fake glyph path metrics, SF-like: digit height = size × 0.62, width =
+    /// chars × size × 0.6; the ✓ glyph is wider (0.85×size) and shorter (0.48×size).
+    func fakeGlyphSize(_ size: CGFloat, _ text: String) -> CGSize {
+        if text == "✓" {
+            return CGSize(width: size * 0.85, height: size * 0.48)
+        }
+        return CGSize(width: CGFloat(text.count) * size * 0.6, height: size * 0.62)
+    }
+    func badge(_ count: String) -> ReadyBadgeLayout {
+        ReadyBadgeGeometry.layout(countText: count, panelHeight: 30, glyphSize: fakeGlyphSize)
+    }
+
+    // 2pt gap between tiers; tiers split the REST: 28pt × (0.6 / 0.4)
+    expect("badge: tier gap is 2pt", Int(ReadyBadgeGeometry.tierGap), 2)
+    let b1 = badge("3")
+    expect("badge: check tier = (30−2)×0.6 = 16.8", Int(b1.checkHeight * 10), 168)
+    expect("badge: digit tier = (30−2)×0.4 = 11.2", Int(b1.digitHeight * 10), 112)
+    // Font sizes: largest whose path height fits its tier
+    // check: 0.48×s ≤ 16.8 → s = 35; digit: 0.62×s ≤ 11.2 → s = 18
+    expect("badge: check font fills 16.8pt tier", Int(b1.checkFontSize), 35)
+    expect("badge: digit font fills 11.2pt tier", Int(b1.digitFontSize), 18)
+    // Width: max(check ceil(35×0.85) = 30, digit ceil(18×0.6) = 11) → check drives
+    expect("badge: 1 digit — wider check drives the width (no clipping)",
+           Int(b1.badgeWidth), 30)
+    // 2 digits: 2×10.8 → 22 < 30 → the check still drives
+    let b2 = badge("33")
+    expect("badge: 2 digits — check still drives (30)", Int(b2.badgeWidth), 30)
+    // 3 digits: 3×10.8 → 33 > 30 → the digit finally widens the block
+    let b3 = badge("333")
+    expect("badge: 3 digits widen the block to 33", Int(b3.badgeWidth), 33)
+    expect("badge: width never shrinks and grows on the 3-digit counter",
+           (b3.badgeWidth > b2.badgeWidth && b2.badgeWidth >= b1.badgeWidth) ? 1 : 0, 1)
+    // Real CoreText metrics smoke check: tiers stay within the 30pt panel
+    let real = ReadyBadgeGeometry.layout(countText: "12", panelHeight: 30,
+                                         glyphSize: { ReadyBadgeGeometry.measureGlyph($0, $1) })
+    expect("badge: real metrics — check tier 16.8pt", Int(real.checkHeight * 10), 168)
+    expect("badge: real metrics — digit tier 11.2pt", Int(real.digitHeight * 10), 112)
+    expect("badge: real metrics — block width fits the panel",
+           real.badgeWidth <= 30 && real.badgeWidth > 0 ? 1 : 0, 1)
+
+    if failures > 0 { print("BADGE TESTS FAILED: \(failures)") } else { print("ALL BADGE TESTS PASSED") }
+}
+
 let args = CommandLine.arguments
 if args.contains("--transitions") {
     runTransitionCases()
+    runBadgeCases()
     exit(failures > 0 ? 1 : 0)
 }
 for path in args.dropFirst() {

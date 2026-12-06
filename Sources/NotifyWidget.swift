@@ -92,6 +92,74 @@ final class GlyphView: NSView {
     }
 }
 
+/// Compact two-tier "finished sessions" badge: a GREEN check mark (systemGreen)
+/// in the top tier (the larger one, ~17pt at panel 30), a 2pt gap, the WHITE
+/// counter below (~11pt). The width follows the digit; the check is centered
+/// over it. Geometry comes from the pure ReadyBadgeGeometry; drawing uses
+/// CTLine like GlyphView.
+final class ReadyBadgeView: NSView {
+
+    private(set) var layout: ReadyBadgeLayout?
+    private let panelHeight: CGFloat
+
+    var countText: String = "" {
+        didSet {
+            guard oldValue != countText else { return }
+            refit()
+            needsDisplay = true
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    init(panelHeight: CGFloat) {
+        self.panelHeight = panelHeight
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        refit()
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func refit() {
+        guard !countText.isEmpty else {
+            layout = nil
+            return
+        }
+        layout = ReadyBadgeGeometry.layout(countText: countText, panelHeight: panelHeight,
+                                           glyphSize: { ReadyBadgeGeometry.measureGlyph($0, $1) })
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: ceil(layout?.badgeWidth ?? 0), height: NSView.noIntrinsicMetric)
+    }
+
+    /// Draws one glyph centered horizontally in the badge and vertically in
+    /// its tier (tierY = tier bottom in this view's bottom-up coordinates).
+    private func drawGlyph(_ text: String, fontSize: CGFloat, color: NSColor,
+                           tierY: CGFloat, tierHeight: CGFloat, ctx: CGContext) {
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let line = CTLineCreateWithAttributedString(
+            NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color]))
+        let b = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        let width = layout?.badgeWidth ?? bounds.width
+        ctx.textPosition = CGPoint(x: (width - b.width) / 2 - b.minX,
+                                   y: tierY + (tierHeight - b.height) / 2 - b.minY)
+        CTLineDraw(line, ctx)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let layout = layout, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        /// Top tier (~60% of the remaining height): green check, centered over
+        /// the digit; sits ABOVE the 2pt gap.
+        drawGlyph("✓", fontSize: layout.checkFontSize, color: NSColor.systemGreen,
+                  tierY: layout.digitHeight + ReadyBadgeGeometry.tierGap,
+                  tierHeight: layout.checkHeight, ctx: ctx)
+        /// Bottom tier (~40%): white digit, same labelColor as other digits.
+        drawGlyph(countText, fontSize: layout.digitFontSize, color: NSColor.labelColor,
+                  tierY: 0, tierHeight: layout.digitHeight, ctx: ctx)
+    }
+}
+
 final class NotifyWidget: NSObject, PKWidget {
 
     /// Deprecated by PockKit, still required by the protocol.
@@ -110,7 +178,7 @@ final class NotifyWidget: NSObject, PKWidget {
     private let iconGap: CGFloat = 6               /// Gap between the glyph group and the icon.
     private let container = NSView(frame: NSRect(x: 0, y: 0, width: 0, height: 30))
     private let rowStack = NSStackView(frame: .zero)
-    private let readyView: GlyphView               /// "✓N" — finished main sessions.
+    private let readyView: ReadyBadgeView         /// compact badge: green ✓ over white N.
     private let waitingView: GlyphView             /// "?N" / "!N" — waiting for the user.
     private let iconGapView = NSView(frame: .zero) /// Fixed 6pt spacer before the icon.
     private let iconView = NSImageView(frame: .zero)
@@ -168,7 +236,7 @@ final class NotifyWidget: NSObject, PKWidget {
         cfg.timeoutIntervalForResource = 8
         cfg.httpMaximumConnectionsPerHost = 1
         urlSession = URLSession(configuration: cfg)
-        readyView = GlyphView(text: "", weight: .semibold, fitHeight: panelHeight - 1)
+        readyView = ReadyBadgeView(panelHeight: panelHeight)
         waitingView = GlyphView(text: "?", weight: .semibold, fitHeight: panelHeight - 1)
         super.init()
         setupUI()
@@ -330,8 +398,10 @@ final class NotifyWidget: NSObject, PKWidget {
         let showReady = readyCount > 0
         let showAnything = showReady || showWaiting
 
-        let readyText = readyCount > 9 ? "✓9+" : (showReady ? "✓\(readyCount)" : "")
-        readyView.text = readyText
+        /// Compact two-tier badge: the digit below (1–3 chars), the green
+        /// check drawn above it by ReadyBadgeView itself.
+        let readyText = readyCount > 9 ? "9+" : (showReady ? "\(readyCount)" : "")
+        readyView.countText = readyText
         readyView.isHidden = !showReady
 
         let waitingText: String
@@ -349,7 +419,7 @@ final class NotifyWidget: NSObject, PKWidget {
         }
 
         let glyphW = showWaiting ? ceil(waitingView.glyphSize.width) : 0
-        let readyW = showReady ? ceil(readyView.glyphSize.width) : 0
+        let readyW = showReady ? ceil(readyView.layout?.badgeWidth ?? 0) : 0
         let visibleCount = (showReady ? 1 : 0) + (showWaiting ? 1 : 0) + ((hasIcon && showAnything) ? 2 : 0) /// icon + its gap
         let spacingTotal = visibleCount > 1 ? CGFloat(visibleCount - 1) * rowStack.spacing : 0
         let iconW = (hasIcon && showAnything) ? iconSide : 0

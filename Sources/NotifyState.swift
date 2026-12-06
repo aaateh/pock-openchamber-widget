@@ -2,11 +2,13 @@
 //  NotifyState.swift
 //  OpenChamber widget for Pock
 //
-//  Pure parsing/transition/zone/sleep logic, shared between the widget binary
-//  and the standalone test.
+//  Pure parsing/transition/zone/sleep/badge-geometry logic, shared between
+//  the widget binary and the standalone test.
 //
 
 import Foundation
+import AppKit
+import CoreText
 
 /// Aggregated "waiting for you" state from `/api/sessions/status`.
 struct NotifyState: Equatable {
@@ -201,5 +203,68 @@ enum NotifyParser {
             }
         }
         return ready
+    }
+}
+
+// MARK: - Compact two-tier "✓N" badge (pure geometry)
+
+/// Geometry of the compact two-tier "finished sessions" badge: a GREEN check
+/// mark in the TOP tier (the LARGER one, ~60% of the remaining height ≈ 17pt
+/// at panel 30), the WHITE counter in the BOTTOM tier (smaller, ~40% ≈ 11pt),
+/// a 2pt GAP between the tiers. The block width follows the digit (1–3 chars)
+/// but never clips a wider check — the check is centered over the digit.
+struct ReadyBadgeLayout: Equatable {
+    let checkHeight: CGFloat
+    let digitHeight: CGFloat
+    let checkFontSize: CGFloat
+    let digitFontSize: CGFloat
+    let checkWidth: CGFloat
+    let digitWidth: CGFloat
+    /// Rendered block width: max(check, digit), never content-driven beyond that.
+    let badgeWidth: CGFloat
+}
+
+enum ReadyBadgeGeometry {
+    /// The check is the LARGER tier (user review: make the digit smaller).
+    static let checkHeightRatio: CGFloat = 0.6
+    static let digitHeightRatio: CGFloat = 0.4
+    /// Vertical gap between the check tier and the digit tier (user review).
+    static let tierGap: CGFloat = 2
+
+    /// `glyphSize(fontSize, text)` returns the EXACT glyph path size (the same
+    /// CoreText .useGlyphPathBounds technique as GlyphView).
+    static func layout(countText: String, panelHeight: CGFloat,
+                       glyphSize: (CGFloat, String) -> CGSize) -> ReadyBadgeLayout {
+        let available = panelHeight - tierGap
+        let checkHeight = available * checkHeightRatio
+        let digitHeight = available * digitHeightRatio
+        let checkFontSize = largestFittingFontSize(text: "✓", fitHeight: checkHeight, glyphSize: glyphSize)
+        let digitFontSize = largestFittingFontSize(text: countText, fitHeight: digitHeight, glyphSize: glyphSize)
+        let check = glyphSize(checkFontSize, "✓")
+        let digit = glyphSize(digitFontSize, countText)
+        return ReadyBadgeLayout(checkHeight: checkHeight, digitHeight: digitHeight,
+                                checkFontSize: checkFontSize, digitFontSize: digitFontSize,
+                                checkWidth: ceil(check.width), digitWidth: ceil(digit.width),
+                                badgeWidth: max(ceil(check.width), ceil(digit.width)))
+    }
+
+    /// Largest font size (1pt steps down from 44 — GlyphView convention) whose
+    /// glyph path height fits `fitHeight`; never below 8pt.
+    static func largestFittingFontSize(text: String, fitHeight: CGFloat,
+                                       glyphSize: (CGFloat, String) -> CGSize) -> CGFloat {
+        var size: CGFloat = 44
+        while size >= 8 {
+            if glyphSize(size, text).height <= fitHeight { return size }
+            size -= 1
+        }
+        return 8
+    }
+
+    /// Exact glyph path size (width + height) of `text` at `fontSize`,
+    /// semibold — the same CoreText .useGlyphPathBounds technique as GlyphView.
+    static func measureGlyph(_ fontSize: CGFloat, _ text: String) -> CGSize {
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+        return CTLineGetBoundsWithOptions(line, .useGlyphPathBounds).size
     }
 }
