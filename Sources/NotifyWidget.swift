@@ -222,6 +222,12 @@ final class NotifyWidget: NSObject, PKWidget {
     /// Sleep suppression: when true, NO timers run and NOTHING is drawn.
     /// Counters and last states stay in memory and are restored on wake.
     private var suppressed = false
+    /// OpenChamber 2.9+: local API requires a Bearer client token. The token is
+    /// issued by POST /auth/session with the UI password from settings.json and
+    /// lives ONLY in process memory (never logged, never written anywhere).
+    private var clientToken = ""
+    private var authBusy = false
+    private var retriedAuthThisCycle = false
 
     /// Ready badge disappears after 5 minutes without new events (user preference).
     private static let readyExpiry: TimeInterval = 5 * 60
@@ -482,8 +488,22 @@ final class NotifyWidget: NSObject, PKWidget {
     private func poll() {
         guard !inFlight else { return }
         inFlight = true
-        guard let port = currentPort(),
-              let url = URL(string: "http://127.0.0.1:\(port)/api/sessions/status") else {
+        retriedAuthThisCycle = false
+        guard let port = currentPort() else {
+            inFlight = false
+            backoff()
+            schedulePoll()
+            return
+        }
+        ensureToken(port: port, force: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.performPoll(port: port, isRetry: false)
+        }
+    }
+
+    /// One data request cycle (token is attached when available).
+    private func performPoll(port: Int, isRetry: Bool) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/sessions/status") else {
             inFlight = false
             backoff()
             schedulePoll()
@@ -491,12 +511,15 @@ final class NotifyWidget: NSObject, PKWidget {
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
-        urlSession.dataTask(with: request) { [weak self] data, response, error in
+        if !clientToken.isEmpty {
+            request.setValue("Bearer \(clientToken)", forHTTPHeaderField: "Authorization")
+        }
+        urlSession.dataTask(with: request) { data, response, error in
             /// Hop to the main queue first: Timer.scheduledTimer needs a run loop,
             /// which URLSession's background queue does not have, and the shared
-            /// state must stay single-threaded.
+            /// state must stay single-threaded. The completion is one-shot, so a
+            /// strong capture is safe here.
             DispatchQueue.main.async {
-                guard let self = self else { return }
                 self.inFlight = false
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if error == nil, status == 200, let data = data {
@@ -522,7 +545,18 @@ final class NotifyWidget: NSObject, PKWidget {
                     self.logEvent("[OpenChamber] poll ok (waiting=\(state?.count ?? -1) ready=\(after))", type: .debug)
                     self.refreshSubSessions(port: port)
                 } else if status == 401 {
-                    /// Unauthorized: show nothing, keep the normal cadence.
+                    /// 401: re-issue the client token and retry ONCE per poll cycle.
+                    let hadToken = !self.clientToken.isEmpty
+                    if AuthGate.shouldRetryAuthAfter401(hadToken: hadToken, isRetry: isRetry) {
+                        self.clientToken = ""
+                        self.logEvent("[OpenChamber] 401 — re-issuing client token, retrying once", type: .debug)
+                        self.ensureToken(port: port, force: true) { [weak self] _ in
+                            guard let retrySelf = self else { return }
+                            retrySelf.performPoll(port: port, isRetry: true)
+                        }
+                        return
+                    }
+                    /// Unauthorized even after a fresh token: show nothing, keep the normal cadence.
                     self.pollInterval = 10
                     self.lastWaitingGlyph = nil
                     self.lastWaitingCount = 0
@@ -565,8 +599,7 @@ final class NotifyWidget: NSObject, PKWidget {
                                                     unconfirmedBusy: &unconfirmedBusy,
                                                     pendingReady: &pendingReady,
                                                     readySessions: &readySessions,
-                                                    confirmedVersion: subSessionsVersion)
-    }
+                                                    confirmedVersion: subSessionsVersion)    }
 
     private func expireReadyIfNeeded() {
         guard !readySessions.isEmpty else { return }
@@ -593,6 +626,9 @@ final class NotifyWidget: NSObject, PKWidget {
         lastListFetch = Date()
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
+        if !clientToken.isEmpty {
+            request.setValue("Bearer \(clientToken)", forHTTPHeaderField: "Authorization")
+        }
         urlSession.dataTask(with: request) { [weak self] data, response, error in
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -605,6 +641,61 @@ final class NotifyWidget: NSObject, PKWidget {
                     self.logEvent("[OpenChamber] sub-session map updated: \(subs.count) subs in recent list (version \(self.subSessionsVersion))")
                 } else {
                     self.logEvent("[OpenChamber] sessions-list refresh failed (status=\(status)), keeping previous map")
+                }
+            }
+        }.resume()
+    }
+
+    // MARK: - Auth (client token)
+
+    /// Reads ONLY the desktopUiPassword key; the value never leaves the process
+    /// (used solely as the /auth/session credential).
+    private func readUiPassword() -> String? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: Self.settingsPath)),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let pw = root["desktopUiPassword"] as? String, !pw.isEmpty else {
+            return nil
+        }
+        return pw
+    }
+
+    /// Issues a client token via POST /auth/session (OpenChamber 2.9+ auth).
+    /// `force` — re-issue even when a token is cached (after a 401).
+    private func ensureToken(port: Int, force: Bool, _ done: @escaping (Bool) -> Void) {
+        if !force, !clientToken.isEmpty { return done(true) }
+        if authBusy { return done(false) }
+        guard let password = readUiPassword() else {
+            clientToken = ""
+            logEvent("[OpenChamber] no desktopUiPassword in settings — cannot authorize local API")
+            return done(false)
+        }
+        authBusy = true
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/auth/session")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 5
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let body: [String: Any] = [
+            "password": password,
+            "trustDevice": true,
+            "issueClientToken": true,
+            "clientLabel": "OpenChamber Pock widget",
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        urlSession.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.authBusy = false
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if error == nil, status == 200, let data = data,
+                   let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   let token = root["clientToken"] as? String, !token.isEmpty {
+                    self.clientToken = token
+                    self.logEvent("[OpenChamber] client token issued", type: .debug)
+                    done(true)
+                } else {
+                    self.logEvent("[OpenChamber] /auth/session failed (status=\(status)) — staying silent")
+                    done(false)
                 }
             }
         }.resume()

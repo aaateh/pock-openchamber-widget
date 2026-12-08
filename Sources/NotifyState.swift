@@ -54,6 +54,17 @@ enum SleepGate {
     }
 }
 
+/// OpenChamber 2.9+: local API requires a Bearer client token (issued by
+/// POST /auth/session with the UI password). Auth 401 policy lives here.
+enum AuthGate {
+    /// 401 policy: re-issue the client token and retry once per poll cycle.
+    /// `hadToken` — a token existed on the failed request; `isRetry` — this request
+    /// already used a freshly issued token.
+    static func shouldRetryAuthAfter401(hadToken: Bool, isRetry: Bool) -> Bool {
+        hadToken && !isRetry
+    }
+}
+
 enum NotifyParser {
 
     // MARK: - Waiting state (/api/sessions/status)

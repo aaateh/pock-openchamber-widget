@@ -236,6 +236,16 @@ func runTransitionCases() {
     }
     expect("sleep: triple duplicate sleep adds no transitions", steps, 4)
 
+    // AUTH 401 POLICY: re-issue token and retry once per poll cycle
+    expect("auth: 401 with token on first attempt -> retry",
+           AuthGate.shouldRetryAuthAfter401(hadToken: true, isRetry: false) ? 1 : 0, 1)
+    expect("auth: 401 on retry -> stop (stay silent)",
+           AuthGate.shouldRetryAuthAfter401(hadToken: true, isRetry: true) ? 1 : 0, 0)
+    expect("auth: 401 without any token -> no retry",
+           AuthGate.shouldRetryAuthAfter401(hadToken: false, isRetry: false) ? 1 : 0, 0)
+    expect("auth: 401 without token on retry -> no retry",
+           AuthGate.shouldRetryAuthAfter401(hadToken: false, isRetry: true) ? 1 : 0, 0)
+
     if failures > 0 { print("TRANSITION TESTS FAILED: \(failures)") } else { print("ALL TRANSITION TESTS PASSED") }
 }
 
