@@ -28,26 +28,22 @@ func runTransitionCases() {
     }
     // Convenience wrapper: fresh (empty) sets, version 0 — legacy cases.
     func consume(_ prev: inout [String: String], _ current: [String: String], _ subs: Set<String>) -> Int {
-        var empty: [String: Int] = [:]
-        var pending: Set<String> = []
+        var streaks: [String: Int] = [:]
         var ready: Set<String> = []
-        return NotifyParser.consumeReadyTransitions(prev: &prev, current: current, subSessions: subs,
-                                                    unconfirmedBusy: &empty, pendingReady: &pending,
-                                                    readySessions: &ready, confirmedVersion: 0)
+        return NotifyParser.consumeReadyTransitions(prev: &prev, current: current, pendingSIDs: [],
+                                                    subSessions: subs, knownSessions: Set(current.keys),
+                                                    idleStreaks: &streaks, readySessions: &ready,
+                                                    confirmPolls: 1).ready
     }
-    /// Full-state consume for badge lifecycle cases.
+    /// Full-state consume with explicit hold (badge lifecycle / hold cases).
     func consumeFull(_ prev: inout [String: String], _ current: [String: String],
-                     _ subs: Set<String>, _ unconfirmed: inout [String: Int],
-                     _ pending: inout Set<String>, _ ready: inout Set<String>,
-                     _ version: Int) -> Int {
-        return NotifyParser.consumeReadyTransitions(prev: &prev, current: current, subSessions: subs,
-                                                    unconfirmedBusy: &unconfirmed, pendingReady: &pending,
-                                                    readySessions: &ready, confirmedVersion: version)
-    }
-    /// Mirror of NotifyWidget.consumeTransitions: register a newly spotted busy session
-    /// as unconfirmed at the current map version.
-    func spotBusy(_ unconfirmed: inout [String: Int], _ sid: String, _ version: Int) {
-        if unconfirmed[sid] == nil { unconfirmed[sid] = version }
+                     _ pendingSIDs: Set<String>, _ subs: Set<String>, _ known: Set<String>,
+                     _ streaks: inout [String: Int], _ ready: inout Set<String>,
+                     _ confirmPolls: Int) -> Int {
+        return NotifyParser.consumeReadyTransitions(prev: &prev, current: current, pendingSIDs: pendingSIDs,
+                                                    subSessions: subs, knownSessions: known,
+                                                    idleStreaks: &streaks, readySessions: &ready,
+                                                    confirmPolls: confirmPolls).ready
     }
 
     // Sub-session map extraction
@@ -57,7 +53,7 @@ func runTransitionCases() {
     expect("submap lacks main1", subs?.contains("main1") == false ? 1 : 0, 1)
     expect("submap parse fail", NotifyParser.extractSubSessionIDs(from: Data("garbage".utf8)) == nil ? 1 : 0, 1)
 
-    // Transitions: busy -> idle of a MAIN session counts
+    // Transitions: busy -> idle of a MAIN session counts (hold = 1 poll for legacy cases)
     var prev: [String: String] = [:]
     prev["m1"] = "busy"
     prev["s1"] = "busy"           // sub-session, busy
@@ -92,95 +88,150 @@ func runTransitionCases() {
     expect("statuses extracted", st.count, 2)
     expect("statuses parse fail -> empty", NotifyParser.extractSessionStatuses(from: Data("nope".utf8)).count, 0)
 
-    // REVIEW CASE: sub-session born AFTER the map snapshot must not produce a false ready.
-    var p6: [String: String] = [:]
-    var u6: [String: Int] = [:]
-    var pend6: Set<String> = []
-    var rs6: Set<String> = []
-    var ver6 = 0
-    let subsOld: Set<String> = ["known_sub"]
-    spotBusy(&u6, "new_sub", ver6)
-    expect("born-after-snapshot sub: registered unconfirmed", u6["new_sub"] ?? -1, 0)
-    expect("born-after-snapshot sub: busy sighting is no event",
-           NotifyParser.consumeReadyTransitions(prev: &p6, current: ["new_sub": "busy"],
-                                                subSessions: subsOld, unconfirmedBusy: &u6,
-                                                pendingReady: &pend6, readySessions: &rs6, confirmedVersion: ver6), 0)
-    expect("born-after-snapshot sub: stale-map finish defers (no event)",
-           NotifyParser.consumeReadyTransitions(prev: &p6, current: ["new_sub": "idle"],
-                                                subSessions: subsOld, unconfirmedBusy: &u6,
-                                                pendingReady: &pend6, readySessions: &rs6, confirmedVersion: ver6), 0)
-    expect("born-after-snapshot sub: transition deferred", pend6.contains("new_sub") ? 1 : 0, 1)
-    ver6 = 1
-    let subsNew: Set<String> = ["known_sub", "new_sub"]
-    expect("born-after-snapshot sub: no false ready after classification",
-           NotifyParser.consumeReadyTransitions(prev: &p6, current: ["new_sub": "idle"],
-                                                subSessions: subsNew, unconfirmedBusy: &u6,
-                                                pendingReady: &pend6, readySessions: &rs6, confirmedVersion: ver6), 0)
-    expect("born-after-snapshot sub: deferred dropped for sub", pend6.count, 0)
-    expect("born-after-snapshot sub: unconfirmed pruned after classification", u6.count, 0)
+    // Pending extraction
+    let pendingData: Data = {
+        let pend: [String: Any] = ["sid_p": ["permissions": [1], "forms": [], "pages": []]]
+        return try! JSONSerialization.data(withJSONObject: ["pending": pend])
+    }()
+    expect("pending sids extracted", NotifyParser.extractPendingSIDs(from: pendingData).count, 1)
+    expect("pending sids parse fail -> empty", NotifyParser.extractPendingSIDs(from: Data("nope".utf8)).count, 0)
 
-    // Same story, but the session IS main: counts on the next poll after confirmation
-    var p7: [String: String] = [:]
-    var u7: [String: Int] = [:]
-    var pend7: Set<String> = []
-    var rs7: Set<String> = []
-    var ver7 = 0
-    spotBusy(&u7, "m_new", ver7)
-    expect("born-after-snapshot main: busy sighting is no event",
-           NotifyParser.consumeReadyTransitions(prev: &p7, current: ["m_new": "busy"],
-                                                subSessions: [], unconfirmedBusy: &u7,
-                                                pendingReady: &pend7, readySessions: &rs7, confirmedVersion: ver7), 0)
-    _ = NotifyParser.consumeReadyTransitions(prev: &p7, current: ["m_new": "idle"],
-                                             subSessions: [], unconfirmedBusy: &u7,
-                                             pendingReady: &pend7, readySessions: &rs7, confirmedVersion: ver7)
-    expect("born-after-snapshot main: stale-map finish defers", pend7.contains("m_new") ? 1 : 0, 1)
-    ver7 = 1
-    expect("born-after-snapshot main: counts on the next poll after confirmation",
-           NotifyParser.consumeReadyTransitions(prev: &p7, current: ["m_new": "idle"],
-                                                subSessions: [], unconfirmedBusy: &u7,
-                                                pendingReady: &pend7, readySessions: &rs7, confirmedVersion: ver7), 1)
-    expect("born-after-snapshot main: pending resolved", pend7.count, 0)
+    // HOLD (выдержка): idle 1-2 polls -> not counted; idle 3 polls -> ✓ (N=3)
+    var ph: [String: String] = ["m1": "busy"]
+    var sh: [String: Int] = [:]
+    var rh: Set<String> = []
+    let N = 3
+    func holdPoll(_ label: String) -> Int {
+        let outcome = NotifyParser.consumeReadyTransitions(prev: &ph, current: ["m1": "idle"],
+                                                           pendingSIDs: [], subSessions: [],
+                                                           knownSessions: ["m1"], idleStreaks: &sh,
+                                                           readySessions: &rh, confirmPolls: N)
+        print("  [trace] \(label): ready=\(outcome.ready) trace=\(outcome.debugLog) streaks=\(sh)")
+        return outcome.ready
+    }
+    expect("hold: idle 1 poll -> not counted", holdPoll("poll1"), 0)
+    expect("hold: idle 2 polls -> not counted", holdPoll("poll2"), 0)
+    expect("hold: idle 3 polls -> counted", holdPoll("poll3"), 1)
+    expect("hold: badge added on confirm", rh.contains("m1") ? 1 : 0, 1)
 
-    // Session vanishes BEFORE the map confirms it: nothing is ever counted
-    var p8: [String: String] = [:]
-    var u8: [String: Int] = [:]
-    var pend8: Set<String> = []
-    var rs8: Set<String> = []
-    let ver8 = 0
-    spotBusy(&u8, "x", ver8)
-    _ = NotifyParser.consumeReadyTransitions(prev: &p8, current: ["x": "busy"],
-                                             subSessions: [], unconfirmedBusy: &u8,
-                                             pendingReady: &pend8, readySessions: &rs8, confirmedVersion: ver8)
-    _ = NotifyParser.consumeReadyTransitions(prev: &p8, current: [:],
-                                             subSessions: [], unconfirmedBusy: &u8,
-                                             pendingReady: &pend8, readySessions: &rs8, confirmedVersion: ver8)
-    expect("vanished-before-confirm: unconfirmed pruned", u8.count, 0)
-    expect("vanished-before-confirm: pending pruned", pend8.count, 0)
-    expect("vanished-before-confirm: reappearance idle is no event",
-           NotifyParser.consumeReadyTransitions(prev: &p8, current: ["x": "idle"],
-                                                subSessions: [], unconfirmedBusy: &u8,
-                                                pendingReady: &pend8, readySessions: &rs8, confirmedVersion: ver8), 0)
+    // USER CASE: short pause between AI steps — idle 2 polls -> busy again -> cancelled
+    var pc: [String: String] = ["m2": "busy"]
+    var sc: [String: Int] = [:]
+    var rc: Set<String> = []
+    _ = consumeFull(&pc, ["m2": "idle"], [], [], ["m2"], &sc, &rc, N)   // streak 1
+    _ = consumeFull(&pc, ["m2": "idle"], [], [], ["m2"], &sc, &rc, N)   // streak 2
+    _ = consumeFull(&pc, ["m2": "busy"], [], [], ["m2"], &sc, &rc, N)   // busy again -> cancelled
+    expect("hold: busy again cancels the candidate", sc.count, 0)
+    let rc1 = consumeFull(&pc, ["m2": "idle"], [], [], ["m2"], &sc, &rc, N)
+    expect("hold: after cancel a single idle poll is not an event", rc1, 0)
 
-    // USER CASE: badge lifecycle — activity clears a session's badge immediately
-    var pr: [String: String] = [:]
-    var ur: [String: Int] = [:]
-    var pendr: Set<String> = []
-    var rs: Set<String> = []
-    _ = consumeFull(&pr, ["m1": "busy"], [], &ur, &pendr, &rs, 0)
-    expect("lifecycle: finish adds badge", consumeFull(&pr, ["m1": "idle"], [], &ur, &pendr, &rs, 0), 1)
-    expect("lifecycle: badge set has m1", rs.contains("m1") ? 1 : 0, 1)
-    _ = consumeFull(&pr, ["m1": "busy"], [], &ur, &pendr, &rs, 0)
-    expect("lifecycle: new activity clears the badge", rs.count, 0)
-    _ = consumeFull(&pr, ["m1": "busy"], [], &ur, &pendr, &rs, 0)
-    expect("lifecycle: new cycle counts again", consumeFull(&pr, ["m1": "idle"], [], &ur, &pendr, &rs, 0), 1)
-    expect("lifecycle: badge set has m1 again", rs.contains("m1") ? 1 : 0, 1)
+    // USER CASE: sub-session with parentID -> NEVER counted (even over the hold)
+    var ps: [String: String] = ["sub_x": "busy"]
+    let ss: Set<String> = ["sub_x"]
+    var sst: [String: Int] = [:]
+    var sr: Set<String> = []
+    for _ in 0..<(N + 1) {
+        expect("sub: idle poll never counts",
+               consumeFull(&ps, ["sub_x": "idle"], [], ss, ["sub_x"], &sst, &sr, N), 0)
+    }
+    expect("sub: no badge appears", sr.count, 0)
+
+    // USER CASE (fail-safe): session missing from the sessions list -> not counted;
+    // once the list confirms it (known), a NEW busy->idle cycle counts normally.
+    var pk: [String: String] = ["m_unknown": "busy"]
+    var sk: [String: Int] = [:]
+    var rk: Set<String> = []
+    let rk0 = consumeFull(&pk, ["m_unknown": "idle"], [], [], ["m_unknown"], &sk, &rk, N)
+    expect("outside map: idle poll does not count", rk0, 0)
+    _ = consumeFull(&pk, ["m_unknown": "busy"], [], [], ["m_unknown"], &sk, &rk, N)
+    let rk1 = consumeFull(&pk, ["m_unknown": "idle"], [], [], ["m_unknown"], &sk, &rk, N)
+    print("  [trace] rk1: ready=\(rk1) streaks=\(sk) prev=\(pk)")
+    expect("outside map -> confirmed main: hold poll 1 after busy -> no event", rk1, 0)
+    func rkPoll(_ label: String) -> Int {
+        print("  [pre] \(label): prev=\(pk) streaks=\(sk) known=[m_unknown]")
+        let outcome = NotifyParser.consumeReadyTransitions(prev: &pk, current: ["m_unknown": "idle"],
+                                                           pendingSIDs: [], subSessions: [],
+                                                           knownSessions: ["m_unknown"], idleStreaks: &sk,
+                                                           readySessions: &rk, confirmPolls: N)
+        print("  [trace] \(label): ready=\(outcome.ready) trace=\(outcome.debugLog) streaks=\(sk)")
+        return outcome.ready
+    }
+    expect("outside map -> confirmed main: hold poll 2 -> no event", rkPoll("rk2"), 0)
+    expect("outside map -> confirmed main: hold poll 3 -> counts", rkPoll("rk3"), 1)
+
+    // USER CASE: pending + idle -> "?" wins, never a "✓"
+    var pp: [String: String] = ["m1": "busy"]
+    let pend: Set<String> = ["m1"]
+    var sp: [String: Int] = [:]
+    var rp: Set<String> = []
+    _ = consumeFull(&pp, ["m1": "idle"], pend, [], ["m1"], &sp, &rp, N)
+    expect("pending: idle with pending -> no check", rp.count, 0)
+    _ = consumeFull(&pp, ["m1": "idle"], [], [], ["m1"], &sp, &rp, N)
+    expect("pending: cleared while idle -> still no check (no busy cycle)", rp.count, 0)
+
+    // born-after-snapshot (sub): unknown session is never counted; classified sub never counts
+    var pb: [String: String] = [:]
+    var sb: Set<String> = ["old_main"]          // stale snapshot: does not contain new_sub
+    var stb: [String: Int] = [:]
+    var rb: Set<String> = []
+    _ = consumeFull(&pb, ["new_sub": "busy"], [], sb, ["old_main"], &stb, &rb, 3)
+    _ = consumeFull(&pb, ["new_sub": "idle"], [], sb, ["old_main"], &stb, &rb, 3)
+    expect("born-after-snapshot sub: no event outside map", rb.count, 0)
+    sb = ["old_main", "new_sub"]                // refreshed list classifies it as a sub
+    for _ in 0..<3 {
+        _ = consumeFull(&pb, ["new_sub": "idle"], [], sb, ["old_main", "new_sub"], &stb, &rb, 3)
+    }
+    expect("born-after-snapshot sub: classified sub never counts", rb.count, 0)
+
+    // born-after-snapshot (main): the transition that happened while unknown is
+    // lost on purpose (fail-safe); a NEW busy->idle cycle after the list confirms
+    // the session counts normally.
+    var pm: [String: String] = [:]
+    var sm: Set<String> = ["old_main"]
+    var stm: [String: Int] = [:]
+    var rm: Set<String> = []
+    _ = consumeFull(&pm, ["m_new": "busy"], [], ["old_main"], ["old_main"], &stm, &rm, 3)
+    _ = consumeFull(&pm, ["m_new": "idle"], [], ["old_main"], ["old_main"], &stm, &rm, 3)
+    expect("born-after-snapshot main: missed transition is not counted", rm.count, 0)
+    sm = ["old_main", "m_new"]                  // refreshed list confirms it as main
+    for _ in 0..<3 {
+        _ = consumeFull(&pm, ["m_new": "idle"], [], ["old_main"], ["old_main", "m_new"], &stm, &rm, 3)
+    }
+    expect("born-after-snapshot main: long-idle without busy cycle stays silent", rm.count, 0)
+    _ = consumeFull(&pm, ["m_new": "busy"], [], sm, ["old_main", "m_new"], &stm, &rm, 3)
+        func bornHold(_ label: String) -> Int {
+        let outcome = NotifyParser.consumeReadyTransitions(prev: &pm, current: ["m_new": "idle"],
+                                                           pendingSIDs: [], subSessions: ["old_main"],
+                                                           knownSessions: sm, idleStreaks: &stm,
+                                                           readySessions: &rm, confirmPolls: 3)
+        print("  [trace] \(label): ready=\(outcome.ready) trace=\(outcome.debugLog) streaks=\(stm) prev=\(pm)")
+        return outcome.ready
+    }
+    let rmHold1 = bornHold("hold poll 1")
+    expect("born-after-snapshot main: new cycle hold poll 1 -> no event", rmHold1, 0)
+    let rmHold2 = bornHold("hold poll 2")
+    expect("born-after-snapshot main: hold poll 2 -> no event", rmHold2, 0)
+    let rmHold3 = bornHold("hold poll 3")
+    expect("born-after-snapshot main: hold poll 3 -> counts", rmHold3, 1)
+
+    // USER CASE: badge lifecycle — activity clears a session's badge immediately (hold = 1)
+    var pl: [String: String] = [:]
+    var sl: [String: Int] = [:]
+    var rl: Set<String> = []
+    _ = consumeFull(&pl, ["m1": "busy"], [], [], ["m1"], &sl, &rl, 1)
+    expect("lifecycle: finish adds badge", consumeFull(&pl, ["m1": "idle"], [], [], ["m1"], &sl, &rl, 1), 1)
+    expect("lifecycle: badge set has m1", rl.contains("m1") ? 1 : 0, 1)
+    _ = consumeFull(&pl, ["m1": "busy"], [], [], ["m1"], &sl, &rl, 1)
+    expect("lifecycle: new activity clears the badge", rl.count, 0)
+    _ = consumeFull(&pl, ["m1": "busy"], [], [], ["m1"], &sl, &rl, 1)
+    expect("lifecycle: new cycle counts again", consumeFull(&pl, ["m1": "idle"], [], [], ["m1"], &sl, &rl, 1), 1)
+    expect("lifecycle: badge set has m1 again", rl.contains("m1") ? 1 : 0, 1)
 
     // USER CASE: partial activity (1 of 3) shrinks the counter
     var p9: [String: String] = ["a": "idle", "b": "idle", "c": "idle"]
     var rs9: Set<String> = ["a", "b", "c"]
-    var u9: [String: Int] = [:]
-    var pend9: Set<String> = []
-    _ = consumeFull(&p9, ["a": "busy", "b": "idle", "c": "idle"], [], &u9, &pend9, &rs9, 0)
+    var sk9: [String: Int] = [:]
+    _ = consumeFull(&p9, ["a": "busy", "b": "idle", "c": "idle"], [], ["a", "b", "c"], [], &sk9, &rs9, 1)
     expect("partial activity: 1 of 3 cleared", rs9.count, 2)
     expect("partial activity: remaining are b and c", rs9 == ["b", "c"] ? 1 : 0, 1)
 

@@ -205,15 +205,16 @@ final class NotifyWidget: NSObject, PKWidget {
     private var lastReadyAt: Date?
     /// sid -> last seen status; busy -> idle of a MAIN session is a ready event.
     private var prevStatuses: [String: String] = [:]
-    /// Sub-session (subagent) IDs from the latest sessions list; refreshed every ~60s
-    /// (immediately when an unknown busy session appears — anti false-ready).
+    /// Sub-session (subagent) IDs from the latest sessions list (parentID set);
+    /// refreshed every ~60s (immediately when an unknown busy session appears).
     private var subSessions: Set<String> = []
-    /// Bumped on every successful map refresh; classifies sightings as confirmed.
-    private var subSessionsVersion = 0
-    /// sid -> map version at first busy sighting; transitions wait for map confirmation.
-    private var unconfirmedBusy: [String: Int] = [:]
-    /// Deferred busy -> idle transitions of unconfirmed sessions; resolved after the map classifies them.
-    private var pendingReady: Set<String> = []
+    /// ALL session IDs from the latest sessions list — the "known sessions" set.
+    /// Fail-safe (user request): a session NOT in this list is never counted,
+    /// even if the list is truncated by the limit.
+    private var knownSessions: Set<String> = []
+    /// Hold (выдержка) counters: sid -> consecutive idle polls. A transition
+    /// busy -> idle counts only after `readyConfirmPolls` polls.
+    private var idleStreaks: [String: Int] = [:]
     private var listInFlight = false
     private var lastListFetch: Date?
     /// Last known waiting state, so the UI can be re-rendered after click-reset.
@@ -574,32 +575,43 @@ final class NotifyWidget: NSObject, PKWidget {
         }.resume()
     }
 
-    /// Counts busy -> idle transitions of MAIN sessions and updates prevStatuses
-    /// and the per-session ready set (busy activity in a counted session removes its badge).
-    /// Anti false-ready (per review): an unknown busy session is registered as
-    /// UNCONFIRMED and forces an out-of-band sub-session map refresh; its
-    /// busy -> idle transition counts only after the map has classified it.
+    /// Counts busy -> idle transitions of MAIN sessions into "✓" events with a
+    /// hold (выдержка, user request): readyConfirmPolls consecutive idle polls
+    /// (~30s by default, tunable via UserDefaults "readyConfirmPolls").
+    /// Fail-safe (per review): an unknown busy session forces an out-of-band
+    /// sub-session map refresh; sessions missing from the sessions list, sub-
+    /// sessions and sessions with pending items are never counted.
+    private var readyConfirmPolls: Int {
+        let v = UserDefaults.standard.integer(forKey: "readyConfirmPolls")
+        return v >= 1 ? v : 3
+    }
+
     private func consumeTransitions(from data: Data) -> Int {
         let statuses = NotifyParser.extractSessionStatuses(from: data)
         guard !statuses.isEmpty else { return 0 }
         var spottedNewBusy = false
         for (sid, st) in statuses where st == "busy" && prevStatuses[sid] == nil {
-            if unconfirmedBusy[sid] == nil {
-                unconfirmedBusy[sid] = subSessionsVersion
-                spottedNewBusy = true
-            }
+            spottedNewBusy = true
+            break
         }
         if spottedNewBusy {
             lastListFetch = nil
             logEvent("[OpenChamber] new busy session spotted, forcing sub-session map refresh", type: .debug)
         }
-        return NotifyParser.consumeReadyTransitions(prev: &prevStatuses,
-                                                    current: statuses,
-                                                    subSessions: subSessions,
-                                                    unconfirmedBusy: &unconfirmedBusy,
-                                                    pendingReady: &pendingReady,
-                                                    readySessions: &readySessions,
-                                                    confirmedVersion: subSessionsVersion)    }
+        let pendingSIDs = NotifyParser.extractPendingSIDs(from: data)
+        let outcome = NotifyParser.consumeReadyTransitions(prev: &prevStatuses,
+                                                           current: statuses,
+                                                           pendingSIDs: pendingSIDs,
+                                                           subSessions: subSessions,
+                                                           knownSessions: knownSessions,
+                                                           idleStreaks: &idleStreaks,
+                                                           readySessions: &readySessions,
+                                                           confirmPolls: readyConfirmPolls)
+        if !outcome.debugLog.isEmpty {
+            logEvent("[OpenChamber] ready candidates: \(outcome.debugLog)", type: .debug)
+        }
+        return outcome.ready
+    }
 
     private func expireReadyIfNeeded() {
         guard !readySessions.isEmpty else { return }
@@ -635,10 +647,12 @@ final class NotifyWidget: NSObject, PKWidget {
                 self.listInFlight = false
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if error == nil, status == 200, let data = data,
+                   let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   let items = root["data"] as? [[String: Any]],
                    let subs = NotifyParser.extractSubSessionIDs(from: data) {
                     self.subSessions = subs
-                    self.subSessionsVersion += 1
-                    self.logEvent("[OpenChamber] sub-session map updated: \(subs.count) subs in recent list (version \(self.subSessionsVersion))")
+                    self.knownSessions = Set(items.compactMap { $0["id"] as? String })
+                    self.logEvent("[OpenChamber] sub-session map updated: \(subs.count) subs, \(self.knownSessions.count) known sessions")
                 } else {
                     self.logEvent("[OpenChamber] sessions-list refresh failed (status=\(status)), keeping previous map")
                 }

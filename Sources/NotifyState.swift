@@ -144,76 +144,100 @@ enum NotifyParser {
         return now.timeIntervalSince(lastEvent) > expiry
     }
 
-    /// Consume busy -> idle transitions of MAIN sessions (sub-sessions never count).
-    /// `prev` is updated in place to become `current` afterwards.
+    /// Consume idle transitions of MAIN sessions into "✓" events with a HOLD
+    /// (выдержка): a transition busy -> idle counts only after the session stays
+    /// idle for `confirmPolls` CONSECUTIVE polls (default 3 ≈ 30s). Short pauses
+    /// between AI steps (1–2 polls) never count; going busy again cancels the
+    /// candidate. Sub-sessions (parentID), sessions missing from the sessions
+    /// list (fail-safe) and sessions with pending items ("?" — they wait for
+    /// YOU, not finished) never count.
     ///
-    /// Anti false-ready rule (per review): a session spotted busy for the first time is
-    /// UNCONFIRMED until the sub-session map refreshes past its appearance version.
-    /// - If it turns idle while still unconfirmed, the transition is DEFERRED
-    ///   (added to `pendingReady`) and resolved on a later poll, right after the
-    ///   map classifies it: counted for a main session, dropped for a sub-session.
-    /// - A session that vanishes before classification is never counted.
-    ///
-    /// Badge lifecycle (user request): `readySessions` tracks WHICH sessions are counted.
-    /// A session finishing adds it to the set; a session going busy again removes its
-    /// badge IMMEDIATELY. The same session finishing again later is a new event.
-    ///
-    /// `unconfirmedBusy` maps sid -> map version at first sighting (in place).
-    /// `pendingReady` holds deferred transitions awaiting map confirmation (in place).
-    /// Returns the number of newly finished main sessions since the previous poll.
+    /// `prev` becomes `current` (in place); `idleStreaks` holds per-sid idle
+    /// poll counters (in place, pruned to `current`); `readySessions` tracks
+    /// which sessions show a badge. Returns the number of new "✓" events.
+    /// `debugLog` — compact per-candidate trace (sid, streak, decision).
     static func consumeReadyTransitions(prev: inout [String: String],
                                         current: [String: String],
+                                        pendingSIDs: Set<String>,
                                         subSessions: Set<String>,
-                                        unconfirmedBusy: inout [String: Int],
-                                        pendingReady: inout Set<String>,
+                                        knownSessions: Set<String>,
+                                        idleStreaks: inout [String: Int],
                                         readySessions: inout Set<String>,
-                                        confirmedVersion: Int) -> Int {
+                                        confirmPolls: Int) -> (ready: Int, debugLog: String) {
         var ready = 0
+        let threshold = max(1, confirmPolls)
+        var trace: [String] = []
         for (sid, status) in current {
-            let seenAtVersion = unconfirmedBusy[sid]
-            let confirmed = (seenAtVersion == nil) || (seenAtVersion! < confirmedVersion)
-            if prev[sid] == "busy", status == "idle" {
-                if confirmed {
-                    if !subSessions.contains(sid) {
-                        ready += 1
-                        readySessions.insert(sid)
-                    }
-                } else {
-                    pendingReady.insert(sid)
+            let shortID = String(sid.prefix(12))
+            let isSub = subSessions.contains(sid)
+            let known = knownSessions.contains(sid)
+            let hasPending = pendingSIDs.contains(sid)
+            if status == "busy" {
+                /// New activity: cancels a hold candidate and clears the badge.
+                if let s = idleStreaks[sid] {
+                    trace.append("\(shortID):cancelled(streak=\(s)->busy)")
+                    idleStreaks.removeValue(forKey: sid)
+                }
+                if readySessions.contains(sid) {
+                    readySessions.remove(sid)
+                    trace.append("\(shortID):badge-cleared(busy)")
+                }
+                continue
+            }
+            /// idle below — classify and hold.
+            if isSub || !known || hasPending {
+                idleStreaks.removeValue(forKey: sid)
+                if prev[sid] == "busy" {
+                    trace.append("\(shortID):skip(sub=\(isSub ? 1 : 0),known=\(known ? 1 : 0),pending=\(hasPending ? 1 : 0))")
+                }
+                continue
+            }
+            if prev[sid] == "busy" {
+                idleStreaks[sid] = 1
+            } else if let s = idleStreaks[sid] {
+                idleStreaks[sid] = s + 1
+            }
+            if let s = idleStreaks[sid] {
+                if s >= threshold && !readySessions.contains(sid) {
+                    ready += 1
+                    readySessions.insert(sid)
+                    trace.append("\(shortID):READY(streak=\(s)/\(threshold),sub=no,known=yes,pending=no)")
+                    idleStreaks.removeValue(forKey: sid)
+                } else if !readySessions.contains(sid) {
+                    trace.append("\(shortID):holding(streak=\(s)/\(threshold))")
                 }
             }
-            /// New activity in a counted session clears its badge right away.
-            if status == "busy", readySessions.contains(sid) {
-                readySessions.remove(sid)
-            }
         }
-        /// Drop sessions that disappeared, so the map cannot grow without bound;
-        /// a vanished session that reappears later must not produce a false transition.
+        /// Prune bookkeeping for sessions that vanished (a vanished hold is
+        /// cancelled — fail-safe, never counted retroactively).
         for sid in prev.keys where current[sid] == nil {
             prev.removeValue(forKey: sid)
         }
         for (sid, status) in current {
             prev[sid] = status
         }
-        /// Resolve deferred transitions now that the map has classified them
-        /// (map version moved past the sighting version).
-        for sid in pendingReady {
-            guard let seenAtVersion = unconfirmedBusy[sid], seenAtVersion < confirmedVersion else { continue }
-            if !subSessions.contains(sid) {
-                ready += 1
-                readySessions.insert(sid)
-            }
-            unconfirmedBusy.removeValue(forKey: sid)
+        for sid in idleStreaks.keys where current[sid] == nil {
+            idleStreaks.removeValue(forKey: sid)
         }
-        pendingReady = pendingReady.filter { unconfirmedBusy[$0] != nil }
-        /// Prune unconfirmed entries for sessions that vanished (never counted, per review)
-        /// or whose sighting the refreshed map has already classified.
-        for sid in unconfirmedBusy.keys where current[sid] == nil || (unconfirmedBusy[sid] ?? 0) < confirmedVersion {
-            if !pendingReady.contains(sid) {
-                unconfirmedBusy.removeValue(forKey: sid)
-            }
+        return (ready: ready, debugLog: trace.joined(separator: " | "))
+    }
+
+    /// Session IDs with at least one pending item (permissions/forms/pages).
+    /// Such sessions "wait for you" — they must show "?", never a "✓".
+    static func extractPendingSIDs(from data: Data) -> Set<String> {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let pending = root["pending"] as? [String: Any] else {
+            return []
         }
-        return ready
+        var sids = Set<String>()
+        for (sid, value) in pending {
+            guard let entry = value as? [String: Any] else { continue }
+            let perms = (entry["permissions"] as? [Any])?.count ?? 0
+            let forms = (entry["forms"] as? [Any])?.count ?? 0
+            let pages = (entry["pages"] as? [Any])?.count ?? 0
+            if perms + forms + pages > 0 { sids.insert(sid) }
+        }
+        return sids
     }
 }
 
